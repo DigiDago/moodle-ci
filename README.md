@@ -129,7 +129,7 @@ reported line.
 
 ```yaml
 security:
-  uses: MON-ORG/moodle-ci/.github/workflows/security.yml@v1
+  uses: MON-ORG/moodle-ci/.github/workflows/security.yml@main
   with:
     strict: true                      # Also fail on community rule ERRORs.
     exclude: "classes/vendor lib/js"  # Extra paths to skip.
@@ -158,37 +158,27 @@ plugins do not need access to this repository at run time. For every change:
 New rules should start as WARNING, and move to ERROR once they produce no
 false positives on our plugins.
 
-## Releasing a new version
+## Releasing a change
 
-Plugins call the workflows with `@v1`. Moving the `v1` tag updates every
-plugin.
+Plugins call the workflows with `@main`: every change merged to `main` applies
+immediately to all plugins, from their next run. A mistake on `main` breaks the
+CI of every plugin at once, so:
 
-1. Merge the changes to `main`, with an entry in the `[Unreleased]` section of
-   `CHANGELOG.md`.
-2. In `CHANGELOG.md`, rename `[Unreleased]` to the new version and date (for
-   example `[1.1.0] - 2027-01-15`), add an empty `[Unreleased]` section and
-   update the links at the bottom. Merge this change.
-3. Tag the release and move the major tag:
+1. Work on a branch and open a PR. The `Lint` checks must pass.
+2. Test the branch on one plugin before merging, by pointing its `ci.yml` to
+   the branch (do not merge that change in the plugin):
+   `uses: MON-ORG/moodle-ci/.github/workflows/plugin-ci.yml@my-branch`
+3. Add an entry under today's date in `CHANGELOG.md`.
+4. Merge. To undo a change, revert its commit on `main`.
 
-   ```sh
-   git checkout main && git pull
-   git tag v1.1.0
-   git tag -f v1
-   git push origin v1.1.0
-   git push -f origin v1
-   ```
-
-For a breaking change, release `v2.0.0`, create a `v2` tag, then update the
-plugins one by one.
-
-Test a change before releasing it by pointing one plugin to the branch:
-`uses: MON-ORG/moodle-ci/.github/workflows/plugin-ci.yml@my-branch`.
+For a change that requires an update in the plugins (a new required input, a
+renamed workflow), keep the old behaviour working until every plugin has been
+updated.
 
 ## Repository settings
 
 - **Private repository**: *Settings → Actions → General → Access*, allow access
   from repositories in the organisation.
-- **Branch `main`**: require a PR, a review from CODEOWNERS and the
-  `actionlint and zizmor` and `Semgrep rules` checks.
-- **Tags**: add a tag ruleset on `v*` so that only the CI maintainers can
-  create, move or delete them.
+- **Branch `main`**: every merge applies to all plugins. Require a PR, a review
+  from CODEOWNERS and the `actionlint and zizmor` and `Semgrep rules` checks,
+  block force pushes, and do not allow administrators to bypass these rules.

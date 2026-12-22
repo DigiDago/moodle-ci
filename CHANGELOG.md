@@ -2,14 +2,13 @@
 
 All notable changes to this repository are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-Plugins call the workflows with the major version tag (`@v1`), which always
-points to the latest `1.x.y` release. A breaking change requires a new major
-version (`v2`).
+Plugins always run the latest version from `main` (`@main`): every merge
+applies immediately. Entries are therefore grouped by merge date instead of
+version number. Add new entries at the top, under the date of the merge.
 
-## [Unreleased]
+## 2026-12-22
 
 ### Added
 
@@ -39,5 +38,3 @@ version (`v2`).
 - `lint.yml`: actionlint and zizmor on this repository's workflows, and tests
   of the Semgrep rules (`tests/semgrep`, `scripts/test-semgrep-rules.sh`).
 - Dependabot updates of the pinned actions, and CODEOWNERS.
-
-[Unreleased]: https://github.com/MON-ORG/moodle-ci/commits/main

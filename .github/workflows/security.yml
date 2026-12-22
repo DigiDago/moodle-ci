@@ -1,0 +1,661 @@
+# Shared security checks for all Moodle plugins.
+# Called by each plugin's ci.yml, it does not run on its own.
+#
+# Jobs:
+#   - code:         Semgrep with Moodle-specific rules and community rules
+#   - dependencies: known vulnerabilities in composer.lock and package-lock.json
+#   - workflows:    security audit of the plugin's GitHub Actions workflows
+#   - secrets:      credentials committed in the code
+#   - result:       single status to require in branch protection
+#
+# By default, the checks run on the commit that triggered the workflow. With
+# "all-branches: true" (weekly scan), they run on every branch matching
+# "branch-pattern" instead.
+name: Security checks
+
+on:
+  workflow_call:
+    inputs:
+      strict:
+        description: >-
+          Also fail on ERROR findings from the community rules (p/php,
+          p/javascript). By default, only the Moodle rules can fail the build.
+        type: boolean
+        default: false
+      exclude:
+        description: >-
+          Extra paths to skip in the code and secrets scans, separated by
+          spaces (for example: "classes/vendor lib/thirdparty").
+        type: string
+        default: ""
+      all-branches:
+        description: >-
+          Scan every branch matching branch-pattern instead of the current
+          commit. Meant for scheduled runs.
+        type: boolean
+        default: false
+      branch-pattern:
+        description: Extended regex of the branches scanned with all-branches.
+        type: string
+        default: "^(main|master|MOODLE_[0-9]{3}_STABLE)$"
+
+permissions:
+  contents: read
+
+env:
+  SEMGREP_VERSION: "1.190.0"
+  ZIZMOR_VERSION: "1.33.1"
+  DETECT_SECRETS_VERSION: "1.5.0"
+  # Paths never scanned: build output and third-party code.
+  DEFAULT_EXCLUDE: "amd/build yui/build vendor node_modules"
+
+jobs:
+  # Lists the refs to scan. An empty ref means the commit that triggered the
+  # workflow.
+  branches:
+    name: Resolve branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      refs: ${{ steps.list.outputs.refs }}
+    steps:
+      - name: List branches
+        id: list
+        env:
+          ALL_BRANCHES: ${{ inputs.all-branches }}
+          PATTERN: ${{ inputs.branch-pattern }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$ALL_BRANCHES" != "true" ]]; then
+            echo 'refs=[""]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          REFS=$(gh api --paginate "repos/$REPOSITORY/branches" --jq '.[].name' \
+            | { grep -E "$PATTERN" || true; } \
+            | jq -R . | jq -cs .)
+          if [[ "$REFS" == "[]" ]]; then
+            echo "::error::No branch matches $PATTERN"
+            exit 1
+          fi
+          echo "Branches: $REFS"
+          echo "refs=$REFS" >> "$GITHUB_OUTPUT"
+
+  code:
+    name: Code (Semgrep)${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
+    needs: branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.branches.outputs.refs) }}
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      # Moodle-specific rules. They are tested by tests/semgrep in the
+      # moodle-ci repository: update the test cases with any change here.
+      - name: Write Moodle rules
+        id: rules
+        env:
+          MOODLE_RULES: |
+            rules:
+              # --- SQL injection -------------------------------------------------------
+              - id: moodle-sql-injection
+                languages: [php]
+                severity: ERROR
+                message: >-
+                  User input reaches a SQL string. Use placeholders (? or :name) and pass
+                  the values in the $params argument instead.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-89: SQL Injection"
+                mode: taint
+                pattern-sources:
+                  - patterns:
+                      - pattern-either:
+                          - pattern: optional_param(..., $TYPE)
+                          - pattern: required_param(..., $TYPE)
+                          - pattern: optional_param_array(..., $TYPE)
+                          - pattern: required_param_array(..., $TYPE)
+                      - metavariable-regex:
+                          metavariable: $TYPE
+                          regex: ^(?!PARAM_(INT|INTEGER|BOOL|FLOAT|ALPHA|ALPHANUM|ALPHAEXT|SEQUENCE)$)
+                  - pattern: $_GET
+                  - pattern: $_POST
+                  - pattern: $_REQUEST
+                  - pattern: $_COOKIE
+                pattern-sanitizers:
+                  - pattern: (int) $X
+                  - pattern: intval(...)
+                  - pattern: clean_param($X, PARAM_INT)
+                  - pattern: $DB->get_in_or_equal(...)
+                pattern-sinks:
+                  # Methods taking the SQL as first argument.
+                  - patterns:
+                      - pattern: $DB->$METHOD($SQL, ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: ^(get_records_sql|get_record_sql|get_records_sql_menu|get_recordset_sql|get_field_sql|get_fieldset_sql|count_records_sql|record_exists_sql|execute)$
+                      - focus-metavariable: $SQL
+                  # Methods taking the table first, then the WHERE clause.
+                  - patterns:
+                      - pattern: $DB->$METHOD($TABLE, $SQL, ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: ^(get_records_select|get_record_select|get_records_select_menu|get_recordset_select|count_records_select|record_exists_select|delete_records_select)$
+                      - focus-metavariable: $SQL
+                  # Methods taking the table, a value, then the WHERE clause.
+                  - patterns:
+                      - pattern: $DB->$METHOD($TABLE, $FIELD, $SQL, ...)
+                      - metavariable-regex:
+                          metavariable: $METHOD
+                          regex: ^(get_field_select|get_fieldset_select|set_field_select)$
+                      - focus-metavariable: $SQL
+
+              # --- Cross-site scripting ------------------------------------------------
+              - id: moodle-xss
+                languages: [php]
+                severity: ERROR
+                message: >-
+                  User input is output without escaping. Use s(), format_string() or
+                  format_text() before printing it.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-79: Cross-site Scripting"
+                mode: taint
+                pattern-sources:
+                  - patterns:
+                      - pattern-either:
+                          - pattern: optional_param(..., $TYPE)
+                          - pattern: required_param(..., $TYPE)
+                      - metavariable-regex:
+                          metavariable: $TYPE
+                          regex: ^PARAM_(RAW|RAW_TRIMMED|CLEANHTML)$
+                  - pattern: $_GET
+                  - pattern: $_POST
+                  - pattern: $_REQUEST
+                  - pattern: $_COOKIE
+                pattern-sanitizers:
+                  - pattern: s(...)
+                  - pattern: format_string(...)
+                  - pattern: format_text(...)
+                  - pattern: clean_text(...)
+                  - pattern: clean_param(...)
+                  - pattern: htmlspecialchars(...)
+                  - pattern: (int) $X
+                  - pattern: intval(...)
+                pattern-sinks:
+                  - pattern: echo ...;
+                  - pattern: print(...)
+                  - pattern: html_writer::tag($T, $X, ...)
+                  - pattern: html_writer::div($X, ...)
+                  - pattern: html_writer::span($X, ...)
+                  - pattern: html_writer::link($U, $X, ...)
+                  - pattern: $OUTPUT->heading($X, ...)
+                  - pattern: $OUTPUT->notification($X, ...)
+
+              # --- Superglobals --------------------------------------------------------
+              - id: moodle-superglobal
+                languages: [php]
+                severity: WARNING
+                message: >-
+                  Direct access to a superglobal. Use optional_param() or required_param()
+                  with the strictest PARAM_* type instead.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-20: Improper Input Validation"
+                pattern-either:
+                  - pattern: $_GET
+                  - pattern: $_POST
+                  - pattern: $_REQUEST
+                  - pattern: $_COOKIE
+
+              # --- Weak parameter types ------------------------------------------------
+              - id: moodle-param-raw
+                languages: [php]
+                severity: INFO
+                message: >-
+                  PARAM_RAW disables input cleaning. Check that a stricter type cannot be
+                  used, and that the value is escaped before output.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-20: Improper Input Validation"
+                patterns:
+                  - pattern-either:
+                      - pattern: optional_param(..., $TYPE)
+                      - pattern: required_param(..., $TYPE)
+                      - pattern: optional_param_array(..., $TYPE)
+                      - pattern: required_param_array(..., $TYPE)
+                  - metavariable-regex:
+                      metavariable: $TYPE
+                      regex: ^PARAM_RAW(_TRIMMED)?$
+
+              # --- Dangerous functions -------------------------------------------------
+              - id: moodle-code-execution
+                languages: [php]
+                severity: ERROR
+                message: >-
+                  This function can execute arbitrary code. Remove it, or justify it with
+                  a "nosemgrep" comment after review.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-95: Eval Injection"
+                pattern-either:
+                  - pattern: eval(...)
+                  - pattern: create_function(...)
+                  - pattern: assert($X)
+                  - pattern: extract($_GET, ...)
+                  - pattern: extract($_POST, ...)
+                  - pattern: extract($_REQUEST, ...)
+
+              - id: moodle-unserialize
+                languages: [php]
+                severity: ERROR
+                message: >-
+                  unserialize() can instantiate arbitrary objects. Use json_decode(), or
+                  pass ['allowed_classes' => false].
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-502: Deserialization of Untrusted Data"
+                patterns:
+                  - pattern: unserialize(...)
+                  - pattern-not: "unserialize($X, ['allowed_classes' => false])"
+                  - pattern-not: "unserialize($X, array('allowed_classes' => false))"
+
+              - id: moodle-command-execution
+                languages: [php]
+                severity: WARNING
+                message: >-
+                  Shell command execution. Make sure every argument goes through
+                  escapeshellarg(), or use the Moodle APIs instead.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-78: OS Command Injection"
+                pattern-either:
+                  - pattern: exec(...)
+                  - pattern: shell_exec(...)
+                  - pattern: system(...)
+                  - pattern: passthru(...)
+                  - pattern: popen(...)
+                  - pattern: proc_open(...)
+                  - pattern: pcntl_exec(...)
+
+              # --- Access control on standalone pages ----------------------------------
+              - id: moodle-missing-login
+                languages: [php]
+                severity: WARNING
+                message: >-
+                  This page loads config.php but never calls require_login(),
+                  require_course_login(), require_admin() or admin_externalpage_setup().
+                  Add the check, or add a "nosemgrep" comment if the page is public.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-862: Missing Authorization"
+                patterns:
+                  - pattern-either:
+                      - pattern: require($CONFIG);
+                      - pattern: require_once($CONFIG);
+                  - metavariable-regex:
+                      metavariable: $CONFIG
+                      regex: .*config\.php
+                  # Only top-level code: config.php is never loaded from a function.
+                  - pattern-not-inside: function $F(...) { ... }
+                  - pattern-not-inside: |
+                      require($CONFIG);
+                      ...
+                      require_login(...);
+                  - pattern-not-inside: |
+                      require($CONFIG);
+                      ...
+                      require_course_login(...);
+                  - pattern-not-inside: |
+                      require($CONFIG);
+                      ...
+                      require_admin();
+                  - pattern-not-inside: |
+                      require($CONFIG);
+                      ...
+                      admin_externalpage_setup(...);
+                  - pattern-not-inside: |
+                      require_once($CONFIG);
+                      ...
+                      require_login(...);
+                  - pattern-not-inside: |
+                      require_once($CONFIG);
+                      ...
+                      require_course_login(...);
+                  - pattern-not-inside: |
+                      require_once($CONFIG);
+                      ...
+                      require_admin();
+                  - pattern-not-inside: |
+                      require_once($CONFIG);
+                      ...
+                      admin_externalpage_setup(...);
+                  - pattern-not-inside: |
+                      define('CLI_SCRIPT', true);
+                      ...
+                  - pattern-not-inside: |
+                      define('CLI_SCRIPT', 1);
+                      ...
+
+              - id: moodle-missing-sesskey
+                languages: [php]
+                severity: WARNING
+                message: >-
+                  Data is changed in a standalone page without a sesskey check. Call
+                  require_sesskey() before the change, or use a moodleform.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-352: Cross-Site Request Forgery"
+                patterns:
+                  - pattern: $DB->$METHOD(...)
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: ^(insert_record|insert_records|update_record|delete_records|delete_records_select|delete_records_list|set_field|set_field_select|execute)$
+                  # Only top-level code: functions and classes are called from elsewhere.
+                  - pattern-not-inside: function $F(...) { ... }
+                  - pattern-not-inside: "class $C { ... }"
+                  - pattern-not-inside: |
+                      require_sesskey();
+                      ...
+                  - pattern-not-inside: |
+                      if (<... confirm_sesskey() ...>) { ... }
+                  - pattern-not-inside: |
+                      if (<... $FORM->get_data() ...>) { ... }
+                  - pattern-not-inside: |
+                      define('CLI_SCRIPT', true);
+                      ...
+                  - pattern-not-inside: |
+                      define('CLI_SCRIPT', 1);
+                      ...
+
+              # --- Templates -----------------------------------------------------------
+              - id: moodle-mustache-unescaped
+                languages: [generic]
+                severity: WARNING
+                message: >-
+                  Triple braces output HTML without escaping. Use {{ }} unless the value is
+                  HTML rendered and cleaned on the server side.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-79: Cross-site Scripting"
+                paths:
+                  include:
+                    - "*.mustache"
+                pattern-regex: \{\{\{\s*[^}]+\}\}\}
+
+              # --- JavaScript ----------------------------------------------------------
+              - id: moodle-js-html-injection
+                languages: [javascript]
+                severity: WARNING
+                message: >-
+                  Dynamic HTML is inserted into the page. Use textContent, or render a
+                  Mustache template with core/templates.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-79: Cross-site Scripting"
+                patterns:
+                  - pattern-either:
+                      - pattern: $EL.innerHTML = $X
+                      - pattern: $EL.outerHTML = $X
+                      - pattern: $EL.insertAdjacentHTML($POS, $X)
+                      - pattern: document.write($X)
+                      - pattern: $Q.html($X)
+                      - pattern: $Q.append($X)
+                  - pattern-not: $EL.innerHTML = "..."
+                  - pattern-not: $EL.innerHTML = ''
+                  - pattern-not: $EL.outerHTML = "..."
+                  - pattern-not: $EL.insertAdjacentHTML($POS, "...")
+                  - pattern-not: $Q.html("...")
+                  - pattern-not: $Q.html()
+                  - pattern-not: $Q.append("...")
+
+              - id: moodle-js-eval
+                languages: [javascript]
+                severity: ERROR
+                message: >-
+                  This call can execute arbitrary code. Remove it, or justify it with a
+                  "nosemgrep" comment after review.
+                metadata:
+                  moodle-ci: true
+                  cwe: "CWE-95: Eval Injection"
+                pattern-either:
+                  - pattern: eval(...)
+                  - pattern: new Function(...)
+                  - pattern: setTimeout("...", ...)
+                  - pattern: setInterval("...", ...)
+        run: |
+          mkdir -p "$RUNNER_TEMP/rules"
+          printf '%s\n' "$MOODLE_RULES" > "$RUNNER_TEMP/rules/moodle.yaml"
+
+      - name: Run Semgrep
+        env:
+          EXTRA_EXCLUDE: ${{ inputs.exclude }}
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          # Tests are skipped too: they often build SQL or HTML on purpose.
+          EXCLUDES=(--exclude=tests)
+          for path in $DEFAULT_EXCLUDE $EXTRA_EXCLUDE; do
+            EXCLUDES+=("--exclude=$path")
+          done
+          pipx run "semgrep==$SEMGREP_VERSION" scan \
+            --metrics=off \
+            --config "$RUNNER_TEMP/rules/moodle.yaml" \
+            --config p/php \
+            --config p/javascript \
+            --exclude='*.min.js' \
+            "${EXCLUDES[@]}" \
+            --json-output="$RUNNER_TEMP/semgrep.json" \
+            .
+
+      # Turns findings into annotations on the PR, writes a summary, and fails
+      # on blocking findings only.
+      - name: Report findings
+        if: ${{ !cancelled() }}
+        env:
+          STRICT: ${{ inputs.strict }}
+        run: |
+          python3 - "$RUNNER_TEMP/semgrep.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          def escape_data(value):
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def escape_property(value):
+              return escape_data(value).replace(":", "%3A").replace(",", "%2C")
+
+          strict = os.environ.get("STRICT") == "true"
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              results = json.load(handle).get("results", [])
+
+          rows = []
+          seen = set()
+          blocking = 0
+          for result in results:
+              extra = result["extra"]
+              rule = result["check_id"].rsplit(".", 1)[-1]
+              # A rule can match the same line twice (for example two sinks).
+              key = (rule, result["path"], result["start"]["line"])
+              if key in seen:
+                  continue
+              seen.add(key)
+              severity = extra.get("severity", "INFO")
+              moodle_rule = bool(extra.get("metadata", {}).get("moodle-ci"))
+              blocks = severity == "ERROR" and (moodle_rule or strict)
+              blocking += blocks
+              level = "error" if blocks else "notice" if severity == "INFO" else "warning"
+              path = result["path"]
+              line = result["start"]["line"]
+              print(
+                  f"::{level} file={escape_property(path)},line={line},"
+                  f"title={escape_property(rule)}::{escape_data(extra.get('message', ''))}"
+              )
+              rows.append((level, rule, path, line))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Semgrep\n\n")
+              if not rows:
+                  summary.write("No findings.\n")
+              else:
+                  summary.write(f"{len(rows)} finding(s), {blocking} blocking.\n\n")
+                  summary.write("| Level | Rule | File | Line |\n|---|---|---|---|\n")
+                  for level, rule, path, line in rows:
+                      safe_path = path.replace("|", "\\|")
+                      summary.write(f"| {level} | {rule} | `{safe_path}` | {line} |\n")
+
+          print(f"{len(rows)} finding(s), {blocking} blocking.")
+          sys.exit(1 if blocking else 0)
+          PY
+
+  dependencies:
+    name: Dependencies${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
+    needs: branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.branches.outputs.refs) }}
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Audit Composer dependencies
+        if: ${{ hashFiles('composer.lock') != '' }}
+        run: composer audit --locked --no-interaction --abandoned=report
+
+      - name: Audit npm dependencies
+        if: ${{ !cancelled() && hashFiles('package-lock.json') != '' }}
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
+
+      - name: Nothing to audit
+        if: ${{ hashFiles('composer.lock', 'package-lock.json') == '' }}
+        run: echo "No composer.lock or package-lock.json found, nothing to audit."
+
+  workflows:
+    name: Workflows (zizmor)${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
+    needs: branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.branches.outputs.refs) }}
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      - name: Audit workflows
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ ! -d .github/workflows ]; then
+            echo "No workflows found, nothing to audit."
+            exit 0
+          fi
+          # Workflows from the same organisation (such as moodle-ci@v1) may be
+          # pinned by tag. Every other action must be pinned by commit SHA.
+          cat > "$RUNNER_TEMP/zizmor.yml" <<YAML
+          rules:
+            unpinned-uses:
+              config:
+                policies:
+                  "$OWNER/*": ref-pin
+                  "*": hash-pin
+          YAML
+          pipx run "zizmor==$ZIZMOR_VERSION" \
+            --offline \
+            --no-progress \
+            --format=github \
+            --min-severity=medium \
+            --config "$RUNNER_TEMP/zizmor.yml" \
+            .
+
+  secrets:
+    name: Secrets${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
+    needs: branches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.branches.outputs.refs) }}
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+
+      # Scans the tracked files of the current commit. The entropy and keyword
+      # detectors are disabled: they flag hashes and language strings.
+      # To ignore a false positive, add "pragma: allowlist secret" in a comment
+      # on the same line.
+      - name: Scan for secrets
+        env:
+          EXTRA_EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          EXCLUDE_REGEX="(^|/)($(echo "$DEFAULT_EXCLUDE $EXTRA_EXCLUDE" | xargs | tr ' ' '|'))/"
+          EXCLUDE_REGEX="${EXCLUDE_REGEX//./\\.}"
+          pipx run "detect-secrets==$DETECT_SECRETS_VERSION" scan \
+            --disable-plugin Base64HighEntropyString \
+            --disable-plugin HexHighEntropyString \
+            --disable-plugin KeywordDetector \
+            --exclude-files "$EXCLUDE_REGEX" \
+            > "$RUNNER_TEMP/secrets.json"
+
+          python3 - "$RUNNER_TEMP/secrets.json" <<'PY'
+          import json
+          import sys
+
+          def escape_property(value):
+              return (value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      .replace(":", "%3A").replace(",", "%2C"))
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              results = json.load(handle)["results"]
+
+          count = 0
+          for path, findings in results.items():
+              for finding in findings:
+                  count += 1
+                  print(
+                      f"::error file={escape_property(path)},line={finding['line_number']},"
+                      f"title=Possible secret::{finding['type']}. Remove it and revoke it."
+                  )
+
+          print(f"{count} possible secret(s) found.")
+          sys.exit(1 if count else 0)
+          PY
+
+  # Single status to require in branch protection: its name stays the same
+  # when jobs are added or removed.
+  result:
+    name: Result
+    needs: [branches, code, dependencies, workflows, secrets]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that everything passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            [[ "$result" == "success" ]] || exit 1
+          done

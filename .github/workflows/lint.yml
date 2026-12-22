@@ -1,0 +1,51 @@
+# Checks this repository on every PR and push to main:
+#   - workflows: syntax (actionlint) and security (zizmor)
+#   - rules: the Moodle Semgrep rules against their test cases
+name: Lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  workflows:
+    name: actionlint and zizmor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # Syntax, expressions and embedded shell scripts.
+      - name: actionlint
+        run: pipx run actionlint-py==1.7.12.25 .github/workflows/*.yml templates/*.yml
+
+      # Security audit: injections, permissions, unpinned actions...
+      - name: zizmor
+        run: pipx run zizmor==1.33.1 --no-progress --offline .github/workflows
+
+  rules:
+    name: Semgrep rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # Same Semgrep version as in security.yml.
+      - name: Install Semgrep
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet semgrep==1.190.0 pyyaml==6.0.5
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Test the rules
+        run: scripts/test-semgrep-rules.sh

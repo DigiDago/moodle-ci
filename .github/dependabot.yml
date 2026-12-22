@@ -1,0 +1,10 @@
+# Keeps the pinned action SHAs up to date in this repository.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

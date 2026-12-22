@@ -1,0 +1,203 @@
+# Shared CI for all Moodle plugins.
+# Called by each plugin's ci.yml, it does not run on its own.
+name: Moodle Plugin CI
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Selects the Moodle versions to test based on the target branch.
+  setup:
+    name: Resolve versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has-versions: ${{ steps.resolve.outputs.has-versions }}
+    steps:
+      - name: Resolve matrix
+        id: resolve
+        env:
+          # Target branch for a PR, current branch for a push.
+          BRANCH: ${{ github.base_ref || github.ref_name }}
+          # The only place to edit when adding a Moodle version.
+          # Set "static": true on one row per version only (lint, style, grunt...).
+          SUPPORTED: |
+            [
+              {"moodle": "503", "php": "8.3", "database": "pgsql",   "static": true},
+              {"moodle": "503", "php": "8.4", "database": "mariadb", "static": false}
+            ]
+        run: |
+          if [[ "$BRANCH" =~ ^MOODLE_([0-9]{3})_(STABLE|DEV)$ ]]; then
+            # MOODLE_503_STABLE, MOODLE_503_DEV: this version only.
+            FILTER="^${BASH_REMATCH[1]}$"
+          elif [[ "$BRANCH" =~ ^MOODLE_([0-9]{2})X_DEV$ ]]; then
+            # MOODLE_50X_DEV: every 50x version in the list.
+            FILTER="^${BASH_REMATCH[1]}[0-9]$"
+          else
+            # Any other branch (not used by the template): the whole list.
+            FILTER="."
+          fi
+
+          MATRIX=$(jq -c --arg f "$FILTER" \
+            '{include: map(select(.moodle | test($f)))}' <<< "$SUPPORTED")
+
+          echo "Branch: $BRANCH"
+          if [[ "$(jq '.include | length' <<< "$MATRIX")" -eq 0 ]]; then
+            # Older branches (for example MOODLE_501_STABLE) are not tested yet:
+            # skip the tests instead of failing.
+            echo "::notice::No supported Moodle version for branch $BRANCH, tests skipped."
+            echo "has-versions=false" >> "$GITHUB_OUTPUT"
+          else
+            jq . <<< "$MATRIX"
+            echo "has-versions=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Moodle ${{ matrix.moodle }} / PHP ${{ matrix.php }} / ${{ matrix.database }}
+    needs: setup
+    if: ${{ needs.setup.outputs.has-versions == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+
+    # An empty image disables the service, so only the required database starts.
+    services:
+      postgres:
+        image: ${{ matrix.database == 'pgsql' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s --health-timeout 5s --health-retries 5
+      mariadb:
+        image: ${{ matrix.database == 'mariadb' && 'mariadb:11' || '' }}
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+          MYSQL_CHARACTER_SET_SERVER: utf8mb4
+          MYSQL_COLLATION_SERVER: utf8mb4_unicode_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - name: Set up PHP ${{ matrix.php }}
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          ini-values: max_input_vars=5000, opcache.enable_cli=1, opcache.jit=disable
+          coverage: none
+
+      - name: Install moodle-plugin-ci
+        run: |
+          composer create-project -n --no-dev --prefer-dist moodlehq/moodle-plugin-ci ci ^4
+          {
+            echo "$PWD/ci/bin"
+            echo "$PWD/ci/vendor/bin"
+          } >> "$GITHUB_PATH"
+          sudo locale-gen en_AU.UTF-8
+          echo "NVM_DIR=$HOME/.nvm" >> "$GITHUB_ENV"
+
+      - name: Install Moodle and the plugin
+        id: install
+        run: moodle-plugin-ci install --plugin ./plugin --db-host=127.0.0.1
+        env:
+          DB: ${{ matrix.database }}
+          MOODLE_BRANCH: MOODLE_${{ matrix.moodle }}_STABLE
+
+      # --- Static checks: once per Moodle version ---
+
+      - name: PHP Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci phplint
+
+      - name: PHP Mess Detector (informational)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        continue-on-error: true
+        run: moodle-plugin-ci phpmd
+
+      - name: Moodle Code Checker
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci phpcs
+
+      - name: PHPDoc Checker
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci phpdoc
+
+      - name: Validate plugin structure
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci validate
+
+      - name: Check upgrade savepoints
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci savepoints
+
+      - name: Mustache Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci mustache
+
+      - name: Grunt (JS, CSS, Gherkin)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        run: moodle-plugin-ci grunt
+
+      # --- Tests: on every PHP / database combination ---
+      # If the plugin has no PHPUnit or Behat tests, the command passes.
+
+      - name: PHPUnit
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: moodle-plugin-ci phpunit --fail-on-warning
+
+      - name: Behat
+        id: behat
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: moodle-plugin-ci behat --profile chrome
+
+      - name: Upload Behat failure dump
+        if: ${{ failure() && steps.behat.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behat-${{ matrix.moodle }}-${{ matrix.php }}-${{ matrix.database }}
+          path: ${{ github.workspace }}/moodledata/behat_dump
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Single status to require in branch protection:
+  # its name stays the same when the matrix changes.
+  result:
+    name: Result
+    needs: [setup, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that everything passed
+        env:
+          SETUP_RESULT: ${{ needs.setup.result }}
+          HAS_VERSIONS: ${{ needs.setup.outputs.has-versions }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "Setup: $SETUP_RESULT, tests: $TEST_RESULT"
+          [[ "$SETUP_RESULT" == "success" ]] || exit 1
+          # Tests are skipped on purpose for branches without a supported version.
+          if [[ "$HAS_VERSIONS" == "false" ]]; then
+            exit 0
+          fi
+          [[ "$TEST_RESULT" == "success" ]]

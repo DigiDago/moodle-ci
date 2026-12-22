@@ -30,12 +30,13 @@ concurrency:
 
 jobs:
   # Tests and code style. Skipped by the weekly scan.
+  # "@main" always runs the latest version of the shared workflows.
   ci:
     if: ${{ github.event_name != 'schedule' }}
-    uses: MON-ORG/moodle-ci/.github/workflows/plugin-ci.yml@v1
+    uses: MON-ORG/moodle-ci/.github/workflows/plugin-ci.yml@main
 
   # Security checks. The weekly scan covers all release branches.
   security:
-    uses: MON-ORG/moodle-ci/.github/workflows/security.yml@v1
+    uses: MON-ORG/moodle-ci/.github/workflows/security.yml@main
     with:
       all-branches: ${{ github.event_name == 'schedule' }}
