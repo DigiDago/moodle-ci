@@ -10,8 +10,7 @@
 # | PR to a DEV branch        | ci, security, version                  |
 # | Push to a DEV branch      | ci, security                           |
 # | PR to a release branch    | release, version                       |
-# | Weekly run                | ci, security on every release branch,  |
-# |                           | then notify if one of them failed      |
+# | Weekly run                | ci, security on every release branch   |
 # | Manual run (any branch)   | ci, security                           |
 name: CI
 
@@ -76,14 +75,3 @@ jobs:
       contents: read
       checks: read
     uses: DigiDago/moodle-ci/.github/workflows/release-check.yml@main
-
-  # Slack message when the weekly run fails. Set the SLACK_WEBHOOK_URL secret
-  # in the organisation or the repository.
-  notify:
-    needs: [ci, security]
-    if: ${{ always() && github.event_name == 'schedule' && contains(needs.*.result, 'failure') }}
-    uses: DigiDago/moodle-ci/.github/workflows/notify-slack.yml@main
-    with:
-      results: ${{ toJSON(needs) }}
-    secrets:
-      webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}

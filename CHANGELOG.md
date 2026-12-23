@@ -8,6 +8,30 @@ Plugins always run the latest version from `main` (`@main`): every merge
 applies immediately. Entries are therefore grouped by merge date instead of
 version number. Add new entries at the top, under the date of the merge.
 
+## 2026-12-23 (evening)
+
+### Removed
+
+- `rulesets/` and `slack/`: the branch rulesets and the Slack app (Munin) are
+  not part of the CI. They are kept outside this repository.
+- `notify-slack.yml` and the `notify` job of the template: Slack notifications
+  are put aside for now. The workflow is kept with the Slack app, outside this
+  repository.
+
+## 2026-12-23 (late afternoon)
+
+### Added
+
+- `slack/`: manifest and icon of `Munin`, the Slack app, setup guide, and
+  an example message.
+
+### Changed
+
+- `notify-slack.yml`: Block Kit message with a header, the status of each
+  check, the failed jobs grouped by branch with links to their logs, and
+  buttons to the run, the Security tab and the repository. Needs
+  `actions: read`, granted by the template.
+
 ## 2026-12-23 (afternoon)
 
 ### Changed

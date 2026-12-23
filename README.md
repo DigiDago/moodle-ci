@@ -13,14 +13,12 @@ The CI logic is maintained here only.
 | `.github/workflows/security.yml` | Reusable workflow: code, dependencies, workflows and secrets security checks |
 | `.github/workflows/version-check.yml` | Reusable workflow: `version.php` checks on PRs |
 | `.github/workflows/release-check.yml` | Reusable workflow: checks on PRs to release branches |
-| `.github/workflows/notify-slack.yml` | Reusable workflow: Slack message when the weekly run fails |
 | `.github/workflows/lint.yml` | Checks this repository: workflows (actionlint, zizmor) and Semgrep rule tests |
 | `.github/dependabot.yml` | Weekly updates of the pinned actions |
 | `.github/CODEOWNERS` | Mandatory review by the CI maintainers |
 | `templates/ci.yml` | File to copy into each plugin |
 | `tests/semgrep/` | Test cases for the Moodle Semgrep rules |
 | `scripts/test-semgrep-rules.sh` | Runs the Semgrep rule tests |
-| `rulesets/` | Branch rulesets to import into each plugin repository |
 | `CHANGELOG.md` | Changes by merge date |
 
 ## Adding the CI to a plugin
@@ -30,9 +28,11 @@ The CI logic is maintained here only.
    branch.
 2. Replace `DigiDago` with the organisation name.
 3. Open a PR to the plugin's DEV branch.
-4. Once the checks have run at least once, import the branch rulesets from
-   `rulesets/` (see `rulesets/README.md`).
-5. For Slack notifications, set the `SLACK_WEBHOOK_URL` secret (see below).
+4. Once the checks have run at least once, protect the branches with
+   rulesets (kept outside this repository). The checks to require on
+   `MOODLE_*_DEV` branches are `ci / Result`, `security / Result` and
+   `version / Result`. Release branches must not require any check: the
+   `release` and `version` checks only show warnings there.
 
 ## When each check runs
 
@@ -45,7 +45,7 @@ Development branches are named `MOODLE_<version>_DEV` (for example
 | PR to a DEV branch | `ci`, `security`, `version` |
 | Push to a DEV branch | `ci`, `security` |
 | PR to a release branch | `release`, `version` |
-| Weekly run (Friday) | `ci` and `security` on every release branch, then `notify` on failure |
+| Weekly run (Friday) | `ci` and `security` on every release branch |
 | Manual run (*Actions* tab, *Run workflow*) | `ci`, `security` on the chosen branch |
 
 The tests only run when the branch has a supported Moodle version (see below).
@@ -68,7 +68,6 @@ the latest Moodle code:
 - `security`: security checks on the same branches. Semgrep and zizmor findings
   go to the *Security* tab (*Code scanning*), visible to maintainers only: the
   workflow logs of a public repository are public, so they only show counts.
-- `notify`: a Slack message if `ci` or `security` failed.
 
 To change the day or time, edit the `cron` line of the plugin's `ci.yml`.
 
@@ -240,20 +239,6 @@ plugins do not need access to this repository at run time. For every change:
 
 New rules should start as WARNING, and move to ERROR once they produce no
 false positives on our plugins.
-
-## Slack notifications (`notify-slack.yml`)
-
-When the weekly run fails, a message with the repository, the failed checks and
-links to the run and the *Security* tab is posted to Slack. Findings are not
-included in the message.
-
-1. In Slack, create an app with an *Incoming Webhook* for the channel to notify,
-   and copy the webhook URL.
-2. In GitHub, add it as the `SLACK_WEBHOOK_URL` secret:
-   *Organization settings -> Secrets and variables -> Actions* (shared with the
-   plugin repositories), or in each plugin repository.
-
-Without the secret, the notification is skipped with a warning.
 
 ## Releasing a change
 
