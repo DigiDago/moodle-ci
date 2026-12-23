@@ -97,6 +97,21 @@ run the plugin's own tests.
 - **Coverage**: PHPUnit measures code coverage (pcov) on the static checks
   row. The percentage of lines and methods appears in the job summary. It is
   informational and never fails the build.
+  A `phpunit.xml` kept in the plugin must list the files to measure in a
+  `<source>` section, or the coverage is skipped with a warning:
+
+  ```xml
+  <source>
+    <include>
+      <directory suffix=".php">.</directory>
+    </include>
+    <exclude>
+      <directory>tests</directory>
+      <directory>lang</directory>
+      <directory>vendor</directory>
+    </exclude>
+  </source>
+  ```
 - **Cache**: downloaded Composer and npm packages are cached for one week per
   PHP / Moodle combination. Packages are still installed from the lock files.
   Caches can be deleted in the plugin's *Actions* tab, *Caches*.

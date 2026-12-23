@@ -225,10 +225,21 @@ jobs:
       # If the plugin has no PHPUnit or Behat tests, the command passes.
 
       - name: PHPUnit
+        id: phpunit
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         env:
           COVERAGE: ${{ matrix.static }}
         run: |
+          # A phpunit.xml kept in the plugin must say which files to measure
+          # (<source> section). Without it, PHPUnit warns "No filter is
+          # configured" and --fail-on-warning fails the tests: skip the
+          # coverage instead.
+          if [[ "$COVERAGE" == "true" && -f plugin/phpunit.xml ]] && ! grep -q '<source' plugin/phpunit.xml; then
+            echo "::warning file=phpunit.xml,title=Coverage::phpunit.xml has no <source> section, so the coverage is not measured."
+            echo "coverage-skipped=no-source" >> "$GITHUB_OUTPUT"
+            COVERAGE=false
+          fi
+
           if [[ "$COVERAGE" == "true" ]]; then
             # Writes coverage.xml in the working directory.
             moodle-plugin-ci phpunit --fail-on-warning --coverage-pcov --coverage-text --coverage-clover
@@ -239,6 +250,8 @@ jobs:
       # Informational: the coverage never fails the build.
       - name: Coverage summary
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        env:
+          SKIPPED: ${{ steps.phpunit.outputs.coverage-skipped }}
         run: |
           python3 - coverage.xml <<'PY'
           import os
@@ -247,6 +260,13 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("## PHPUnit coverage\n\n")
+              if os.environ.get("SKIPPED") == "no-source":
+                  summary.write(
+                      "Not measured: the plugin's phpunit.xml has no `<source>` section "
+                      "listing the files to measure.\n"
+                  )
+                  print("Coverage not measured: no <source> section in phpunit.xml.")
+                  sys.exit(0)
               if not os.path.exists(sys.argv[1]):
                   summary.write("No coverage report: the plugin has no PHPUnit tests.\n")
                   print("No coverage report.")

@@ -10,6 +10,12 @@ version number. Add new entries at the top, under the date of the merge.
 
 ## 2026-12-23 (evening)
 
+### Fixed
+
+- `plugin-ci.yml`: PHPUnit failed with "No filter is configured, code coverage
+  will not be processed" when the plugin's `phpunit.xml` has no `<source>`
+  section. The coverage is now skipped with a warning in that case.
+
 ### Removed
 
 - `rulesets/` and `slack/`: the branch rulesets and the Slack app (Munin) are
